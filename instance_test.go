@@ -187,6 +187,10 @@ func TestInstanceUpdateWithOptionalParams(t *testing.T) {
 				Timeout: hypeman.String("2s"),
 				Type:    hypeman.HealthCheckTypeNone,
 			},
+			Network: hypeman.InstanceUpdateParamsNetwork{
+				BandwidthDownload: hypeman.String("1Gbps"),
+				BandwidthUpload:   hypeman.String("1Gbps"),
+			},
 			RestartPolicy: hypeman.RestartPolicyParam{
 				Backoff:     hypeman.String("5s"),
 				MaxAttempts: hypeman.Int(10),
@@ -459,7 +463,7 @@ func TestInstanceStats(t *testing.T) {
 	}
 }
 
-func TestInstanceStop(t *testing.T) {
+func TestInstanceStopWithOptionalParams(t *testing.T) {
 	t.Skip("Mock server tests are disabled")
 	baseURL := "http://localhost:4010"
 	if envURL, ok := os.LookupEnv("TEST_API_BASE_URL"); ok {
@@ -472,7 +476,13 @@ func TestInstanceStop(t *testing.T) {
 		option.WithBaseURL(baseURL),
 		option.WithAPIKey("My API Key"),
 	)
-	_, err := client.Instances.Stop(context.TODO(), "id")
+	_, err := client.Instances.Stop(
+		context.TODO(),
+		"id",
+		hypeman.InstanceStopParams{
+			Force: hypeman.Bool(true),
+		},
+	)
 	if err != nil {
 		var apierr *hypeman.Error
 		if errors.As(err, &apierr) {
