@@ -187,6 +187,10 @@ func TestInstanceUpdateWithOptionalParams(t *testing.T) {
 				Timeout: hypeman.String("2s"),
 				Type:    hypeman.HealthCheckTypeNone,
 			},
+			Network: hypeman.InstanceUpdateParamsNetwork{
+				BandwidthDownload: hypeman.String("1Gbps"),
+				BandwidthUpload:   hypeman.String("1Gbps"),
+			},
 			RestartPolicy: hypeman.RestartPolicyParam{
 				Backoff:     hypeman.String("5s"),
 				MaxAttempts: hypeman.Int(10),
