@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -163,4 +165,88 @@ func TestWithTokenSourceUsesTheFallbackToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []attempt{{authorization: []string{"Bearer static-key"}, retryCount: "0"}}, attempts())
 	assert.EqualValues(t, 1, fallbacks.Load())
+}
+
+type closeRecorder struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (c *closeRecorder) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+func TestWithTokenSourceFailureClosesTheRequestBody(t *testing.T) {
+	srv, attempts := flakyServer(t, 0)
+	failing := tokenSourceFunc(func(context.Context) (string, error) { return "", errors.New("no token") })
+	client := hypeman.NewClient(option.WithBaseURL(srv.URL), oauth.WithTokenSource(failing))
+	body := &closeRecorder{Reader: strings.NewReader("archive")}
+
+	err := client.Post(context.Background(), "volumes/from-archive", body, nil)
+	require.Error(t, err)
+	assert.Empty(t, attempts())
+	assert.True(t, body.closed.Load())
+}
+
+// The client keeps the response of a failed call, and a response names the
+// request that was sent.
+func TestWithTokenSourceKeepsTheTokenOutOfKeptResponses(t *testing.T) {
+	const secret = "access-SECRET-eyJhbGciOiJFUzI1NiJ9.e30.c2lnbmF0dXJl"
+	var sent atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/health" {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":"forbidden","message":"no"}`)
+			return
+		}
+		fmt.Fprint(w, `{"status":"ok"}`)
+	}))
+	defer srv.Close()
+	client := hypeman.NewClient(option.WithBaseURL(srv.URL), option.WithMaxRetries(0), oauth.WithTokenSource(oauth.StaticTokenSource(secret)))
+
+	var kept *http.Response
+	_, err := client.Health.Check(context.Background(), option.WithResponseInto(&kept))
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer "+secret, sent.Load())
+	require.NotNil(t, kept)
+	assert.Empty(t, kept.Request.Header.Get("Authorization"))
+
+	_, err = client.Instances.Get(context.Background(), "inst")
+	var apiErr *hypeman.Error
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "Bearer "+secret, sent.Load())
+	assert.Empty(t, apiErr.Response.Request.Header.Get("Authorization"))
+	for _, rendering := range []string{err.Error(), string(apiErr.DumpRequest(true)), string(apiErr.DumpResponse(true)), fmt.Sprintf("%+v", apiErr.Response.Request.Header)} {
+		assert.NotContains(t, rendering, "SECRET")
+	}
+}
+
+// A redirected request links the response that redirected it, and that
+// response names the request sent before, with its token.
+func TestWithTokenSourceKeepsNoRedirectHistory(t *testing.T) {
+	const secret = "access-SECRET-eyJhbGciOiJFUzI1NiJ9.e30.c2lnbmF0dXJl"
+	var hops atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hops.Add(1)
+		if r.URL.Path != "/moved" {
+			http.Redirect(w, r, "/moved", http.StatusTemporaryRedirect)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"code":"forbidden","message":"no"}`)
+	}))
+	defer srv.Close()
+	client := hypeman.NewClient(option.WithBaseURL(srv.URL), option.WithMaxRetries(0), oauth.WithTokenSource(oauth.StaticTokenSource(secret)))
+
+	_, err := client.Instances.Get(context.Background(), "inst")
+	var apiErr *hypeman.Error
+	require.ErrorAs(t, err, &apiErr)
+	assert.EqualValues(t, 2, hops.Load())
+	assert.Equal(t, "/moved", apiErr.Response.Request.URL.Path)
+	assert.Empty(t, apiErr.Response.Request.Header.Get("Authorization"))
+	assert.Nil(t, apiErr.Response.Request.Response)
 }

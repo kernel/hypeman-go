@@ -30,6 +30,9 @@ const (
 	// does not arrive with a token that expired on the way.
 	expiryMargin = 5 * time.Second
 
+	// A token said to live one second may have none of it left; see run.
+	minExpiresIn = 2
+
 	minBackoff = time.Second
 	maxBackoff = 30 * time.Second
 )
@@ -49,6 +52,9 @@ var knownCodes = []string{CodeInvalidRequest, CodeUnsupportedGrantType, CodeInva
 // server. It is called once for every exchange attempt, because an identity
 // token may be accepted only once. Its context has the values of the Token
 // call that started the exchange, and the exchange's own deadline.
+//
+// Its error is kept in an [*IdentityError] as it is, so it must not hold a
+// token or text from an identity provider's response.
 type IdentityTokenFunc func(ctx context.Context) (string, error)
 
 // ExchangeConfig configures [NewTokenSource].
@@ -101,7 +107,8 @@ type RefreshResult struct {
 	ExpiresIn time.Duration
 }
 
-// IdentityError reports that the [IdentityTokenFunc] produced no identity token.
+// IdentityError reports that the [IdentityTokenFunc] produced no identity
+// token. Err is that function's own error.
 type IdentityError struct {
 	Err error
 }
@@ -118,17 +125,17 @@ type ExchangeError struct {
 	// Code is the OAuth error code of the answer when it is one of the Code
 	// constants, and empty otherwise.
 	Code string
-	// Err says why the request got no answer or why the answer could not be
-	// read: [context.DeadlineExceeded], [context.Canceled] or an error with a
-	// fixed text. The HTTP client's own error is not kept, because its text
-	// can quote the server.
+	// Err says why the request got no answer, why the answer could not be
+	// read or why its token could not be used: [context.DeadlineExceeded],
+	// [context.Canceled] or an error with a fixed text. The HTTP client's own
+	// error is not kept, because its text can quote the server.
 	Err error
 }
 
 func (e *ExchangeError) Error() string {
 	switch {
 	case e.Err != nil && e.StatusCode != 0:
-		return fmt.Sprintf("oauth: token exchange failed: HTTP %d response not read: %v", e.StatusCode, e.Err)
+		return fmt.Sprintf("oauth: token exchange failed: HTTP %d: %v", e.StatusCode, e.Err)
 	case e.Err != nil:
 		return "oauth: token exchange failed: " + e.Err.Error()
 	case e.Code != "":
@@ -147,6 +154,7 @@ var (
 	errCertificate = errors.New("server certificate not accepted")
 	errConnect     = errors.New("connection failed")
 	errNoResponse  = errors.New("no usable HTTP response")
+	errTooLate     = errors.New("access token expired before it arrived")
 )
 
 // transportFailure returns the fixed error that stands for an HTTP client error.
@@ -263,44 +271,40 @@ type exchangeTokenSource struct {
 	retryAt   time.Time
 }
 
-// refresh is one exchange in progress. token and err are set before done is closed.
+// refresh is one exchange in progress. done is closed once its result is in
+// the token source.
 type refresh struct {
-	done  chan struct{}
-	token string
-	err   error
+	done chan struct{}
 }
 
 func (s *exchangeTokenSource) Token(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	now := s.now()
-	usable := s.token != "" && now.Before(s.expiresAt)
-	if usable && now.Before(s.refreshAt) {
-		token := s.token
+	for {
+		s.mu.Lock()
+		now := s.now()
+		usable := s.token != "" && now.Before(s.expiresAt)
+		r := s.refresh
+		if r == nil && !(usable && now.Before(s.refreshAt)) && !now.Before(s.retryAt) {
+			r = &refresh{done: make(chan struct{})}
+			s.refresh = r
+			// The refresh serves every caller, so it keeps the first caller's
+			// context values but not its cancellation or deadline.
+			go s.run(context.WithoutCancel(ctx), r)
+		}
+		token, lastErr := s.token, s.lastErr
 		s.mu.Unlock()
-		return token, nil
-	}
-	r := s.refresh
-	if r == nil && !now.Before(s.retryAt) {
-		r = &refresh{done: make(chan struct{})}
-		s.refresh = r
-		// The refresh serves every caller, so it keeps the first caller's
-		// context values but not its cancellation or deadline.
-		go s.run(context.WithoutCancel(ctx), r)
-	}
-	token, lastErr := s.token, s.lastErr
-	s.mu.Unlock()
 
-	if usable {
-		return token, nil
-	}
-	if r == nil {
-		return "", lastErr
-	}
-	select {
-	case <-r.done:
-		return r.token, r.err
-	case <-ctx.Done():
-		return "", ctx.Err()
+		if usable {
+			return token, nil
+		}
+		if r == nil {
+			return "", lastErr
+		}
+		// What the refresh left is judged again, by the clock as it is then.
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
 }
 
@@ -311,17 +315,25 @@ func (s *exchangeTokenSource) run(ctx context.Context, r *refresh) {
 	token, lifetime, err := s.exchange(ctx)
 	end := s.now()
 
+	// The lifetime is counted from before the request, so the token is never
+	// held past the moment the authorization server set. expires_in is whole
+	// seconds up to an expiry that is itself cut to a whole second, so as
+	// much as a second of it may be gone already.
+	usable := lifetime - time.Second
+	expiresAt := start.Add(usable - min(expiryMargin, usable/10))
+	if err == nil && !end.Before(expiresAt) {
+		token, lifetime, err = "", 0, &ExchangeError{StatusCode: http.StatusOK, Err: errTooLate}
+	}
+
 	s.mu.Lock()
 	if err != nil {
 		s.backoff = min(max(2*s.backoff, minBackoff), maxBackoff)
 		s.retryAt = end.Add(s.backoff)
 		s.lastErr = err
 	} else {
-		// The lifetime is counted from before the request, so the token is
-		// never held past the moment the authorization server set.
 		s.token = token
-		s.refreshAt = start.Add(lifetime - min(refreshEarly, lifetime/4))
-		s.expiresAt = start.Add(lifetime - min(expiryMargin, lifetime/10))
+		s.refreshAt = start.Add(usable - min(refreshEarly, usable/4))
+		s.expiresAt = expiresAt
 		s.backoff, s.retryAt, s.lastErr = 0, time.Time{}, nil
 	}
 	s.refresh = nil
@@ -338,7 +350,6 @@ func (s *exchangeTokenSource) run(ctx context.Context, r *refresh) {
 		}
 		s.onRefresh(result)
 	}
-	r.token, r.err = token, err
 	close(r.done)
 }
 
@@ -365,11 +376,19 @@ func (s *exchangeTokenSource) exchange(ctx context.Context) (string, time.Durati
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
+	// The transport logs what a server sends on an idle connection, so the
+	// connection is not kept.
+	req.Close = true
 	res, err := s.client.Do(req)
 	if err != nil {
 		return "", 0, &ExchangeError{Err: transportFailure(err)}
 	}
 	defer res.Body.Close()
+	// The body of a protocol switch is the connection itself, which no
+	// deadline closes.
+	if res.StatusCode == http.StatusSwitchingProtocols {
+		return "", 0, &ExchangeError{StatusCode: res.StatusCode}
+	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if err != nil {
 		return "", 0, &ExchangeError{StatusCode: res.StatusCode, Err: transportFailure(err)}
@@ -398,7 +417,7 @@ func (s *exchangeTokenSource) exchange(ctx context.Context) (string, time.Durati
 	}
 	malformed := tooLarge || json.Unmarshal(body, &answer) != nil ||
 		!strings.EqualFold(answer.TokenType, "Bearer") || !isBearerToken(answer.AccessToken) ||
-		answer.ExpiresIn < 1 || answer.ExpiresIn > int64(24*time.Hour/time.Second)
+		answer.ExpiresIn < minExpiresIn || answer.ExpiresIn > int64(24*time.Hour/time.Second)
 	if malformed {
 		return "", 0, &ExchangeError{StatusCode: http.StatusOK}
 	}

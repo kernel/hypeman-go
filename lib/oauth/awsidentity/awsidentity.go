@@ -23,9 +23,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/kernel/hypeman-go/lib/oauth"
 )
@@ -95,11 +98,88 @@ func NewTokenFunc(cfg Config) (oauth.IdentityTokenFunc, error) {
 			DurationSeconds:  &seconds,
 		})
 		if err != nil {
-			return "", fmt.Errorf("awsidentity: GetWebIdentityToken: %w", err)
+			return "", callError(err)
 		}
 		if out == nil || out.WebIdentityToken == nil || *out.WebIdentityToken == "" {
 			return "", errors.New("awsidentity: GetWebIdentityToken returned no token")
 		}
 		return *out.WebIdentityToken, nil
 	}, nil
+}
+
+// Error reports a GetWebIdentityToken call that returned no token. Its text is
+// made of the fields below and fixed words. The AWS SDK's own error is not
+// kept, because it can hold what STS sent.
+type Error struct {
+	// Code is the AWS error code of the answer, such as AccessDenied, when
+	// it is one this package knows. Any other code is left out.
+	Code string
+	// StatusCode is the HTTP status of the answer, or 0 when there was none:
+	// no credentials, no region, or no connection.
+	StatusCode int
+	// Err is [context.DeadlineExceeded] or [context.Canceled] when that is
+	// why the call ended, and nil otherwise.
+	Err error
+}
+
+func (e *Error) Error() string {
+	switch {
+	case e.Err != nil:
+		return "awsidentity: GetWebIdentityToken: " + e.Err.Error()
+	case e.Code != "":
+		return fmt.Sprintf("awsidentity: GetWebIdentityToken refused: %s (HTTP %d)", e.Code, e.StatusCode)
+	case e.StatusCode != 0:
+		return fmt.Sprintf("awsidentity: GetWebIdentityToken failed: HTTP %d", e.StatusCode)
+	default:
+		return "awsidentity: GetWebIdentityToken failed without an answer"
+	}
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+// The error codes kept in Error.Code: those of GetWebIdentityToken and the
+// ones AWS answers any signed request with.
+var knownCodes = []string{
+	"JWTPayloadSizeExceededException",
+	"OutboundWebIdentityFederationDisabledException",
+	"SessionDurationEscalationException",
+	"AccessDenied",
+	"AccessDeniedException",
+	"ExpiredToken",
+	"ExpiredTokenException",
+	"IncompleteSignature",
+	"InternalFailure",
+	"InvalidClientTokenId",
+	"InvalidParameterValue",
+	"MissingAuthenticationToken",
+	"OptInRequired",
+	"RegionDisabledException",
+	"RequestExpired",
+	"ServiceUnavailable",
+	"SignatureDoesNotMatch",
+	"Throttling",
+	"ThrottlingException",
+	"UnrecognizedClientException",
+	"ValidationError",
+}
+
+func callError(err error) *Error {
+	out := &Error{}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		out.Err = context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		out.Err = context.Canceled
+	}
+	var response *smithyhttp.ResponseError
+	if errors.As(err, &response) {
+		out.StatusCode = response.HTTPStatusCode()
+	}
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		if i := slices.Index(knownCodes, api.ErrorCode()); i >= 0 {
+			out.Code = knownCodes[i]
+		}
+	}
+	return out
 }

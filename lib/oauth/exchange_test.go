@@ -121,6 +121,7 @@ func TestExchangeRequestOnTheWire(t *testing.T) {
 			assert.Equal(t, "/oauth/token", got.URL.Path)
 			assert.Empty(t, got.URL.RawQuery)
 			assert.Equal(t, "application/x-www-form-urlencoded", got.Header.Get("Content-Type"))
+			assert.True(t, got.Close, "the connection is not kept")
 			assert.NotContains(t, got.Header, "Authorization")
 			assert.NotContains(t, got.Header, "Cookie")
 
@@ -156,7 +157,7 @@ func TestTokenIsCachedAndRefreshedEarly(t *testing.T) {
 	assert.Equal(t, "token-1", token)
 	h.awaitRefresh(t)
 
-	h.clock.Advance(239 * time.Second)
+	h.clock.Advance(238 * time.Second)
 	for range 10 {
 		token, err = h.Token(ctx)
 		require.NoError(t, err)
@@ -646,7 +647,7 @@ func TestTransportFailures(t *testing.T) {
 		"unknown host":          {"https://auth.example.com", noSuchHost, 0, "oauth: token exchange failed: host lookup failed"},
 		"untrusted certificate": {untrusted.URL, nil, 0, "oauth: token exchange failed: server certificate not accepted"},
 		"no answer in time":     {slow.URL, nil, 0, "oauth: token exchange failed: context deadline exceeded"},
-		"answer cut short":      {cut.URL, nil, 200, "oauth: token exchange failed: HTTP 200 response not read: no usable HTTP response"},
+		"answer cut short":      {cut.URL, nil, 200, "oauth: token exchange failed: HTTP 200: no usable HTTP response"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, ExchangeConfig{Issuer: tt.issuer, HTTPClient: tt.client, RefreshTimeout: 500 * time.Millisecond})
@@ -683,6 +684,138 @@ func rawServer(t *testing.T, response func(request string) string) string {
 		}
 	}()
 	return "http://" + listener.Addr().String()
+}
+
+// expires_in counts whole seconds to an expiry cut to a whole second, so a
+// token said to live one second may be expired on arrival.
+func TestTokenSaidToLiveOneSecondIsRefused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { writeToken(w, "access", 1) }))
+	defer srv.Close()
+	h := newHarness(t, ExchangeConfig{Issuer: srv.URL})
+
+	_, err := h.Token(context.Background())
+	var exchangeErr *ExchangeError
+	require.ErrorAs(t, err, &exchangeErr)
+	assert.Equal(t, http.StatusOK, exchangeErr.StatusCode)
+}
+
+func TestTokenIsNotServedInTheSecondItsLifetimeMayLack(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(numbered(&requests, 2))
+	defer srv.Close()
+	h := newHarness(t, ExchangeConfig{Issuer: srv.URL})
+	ctx := context.Background()
+
+	token, err := h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	h.awaitRefresh(t)
+
+	h.clock.Advance(950 * time.Millisecond)
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-2", token)
+}
+
+func TestTokenThatArrivesExpiredIsAFailedRefresh(t *testing.T) {
+	var h *harness
+	var slow atomic.Bool
+	slow.Store(true)
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if slow.Load() {
+			h.clock.Advance(1500 * time.Millisecond)
+		}
+		writeToken(w, fmt.Sprintf("token-%d", requests.Add(1)), 2)
+	}))
+	defer srv.Close()
+	h = newHarness(t, ExchangeConfig{Issuer: srv.URL})
+	ctx := context.Background()
+
+	token, err := h.Token(ctx)
+	assert.Empty(t, token)
+	var exchangeErr *ExchangeError
+	require.ErrorAs(t, err, &exchangeErr)
+	assert.Equal(t, "oauth: token exchange failed: HTTP 200: access token expired before it arrived", err.Error())
+	result := h.awaitRefresh(t)
+	assert.Equal(t, OutcomeExchangeError, result.Outcome)
+	assert.Zero(t, result.ExpiresIn)
+
+	// It backs off like any failed refresh.
+	slow.Store(false)
+	_, err = h.Token(ctx)
+	require.ErrorAs(t, err, &exchangeErr)
+	assert.EqualValues(t, 1, requests.Load())
+	h.clock.Advance(time.Second)
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-2", token)
+}
+
+// A caller that waited for a refresh gets what is usable when the wait ends,
+// not what the refresh produced.
+func TestWaiterIsNotGivenATokenThatExpiredWhileItWaited(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(numbered(&requests, 2))
+	defer srv.Close()
+	clock := &fakeClock{now: time.Unix(1_700_000_000, 0)}
+	var delayed atomic.Bool
+	ts, err := NewTokenSource(ExchangeConfig{
+		Issuer:           srv.URL,
+		FederationRuleID: "ci",
+		IdentityToken:    func(context.Context) (string, error) { return "identity", nil },
+		OnRefresh: func(RefreshResult) {
+			if delayed.CompareAndSwap(false, true) {
+				clock.Advance(10 * time.Second)
+			}
+		},
+	})
+	require.NoError(t, err)
+	ts.(*exchangeTokenSource).now = clock.Now
+
+	token, err := ts.Token(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "token-2", token)
+}
+
+// The body of a 101 answer is the connection, which the server here never
+// closes and no deadline of the request covers.
+func TestProtocolSwitchIsRefusedWithoutReadingTheConnection(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold); listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n")
+				<-hold
+			}()
+		}
+	}()
+	h := newHarness(t, ExchangeConfig{Issuer: "http://" + listener.Addr().String(), RefreshTimeout: time.Hour})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := h.Token(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var exchangeErr *ExchangeError
+		require.ErrorAs(t, err, &exchangeErr)
+		assert.Equal(t, http.StatusSwitchingProtocols, exchangeErr.StatusCode)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the exchange is still reading the switched connection")
+	}
 }
 
 func TestResponseSizeIsBounded(t *testing.T) {
@@ -888,7 +1021,7 @@ func TestCookieJarIsNotUsed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookies = append(cookies, r.Header.Get("Cookie"))
 		http.SetCookie(w, &http.Cookie{Name: "session", Value: "1"})
-		writeToken(w, "access", 1)
+		writeToken(w, "access", 2)
 	}))
 	defer srv.Close()
 	jar := &recordingJar{}

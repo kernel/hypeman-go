@@ -47,7 +47,8 @@
 // # Errors
 //
 // A failed exchange is an [*IdentityError] when no identity token could be
-// obtained and an [*ExchangeError] otherwise. An ExchangeError and a
+// obtained and an [*ExchangeError] otherwise. An IdentityError holds the
+// identity token function's own error. An ExchangeError and a
 // [RefreshResult] never contain a token or anything else the authorization
 // server sent, other than the HTTP status and, when the answer named one of
 // the Code constants, that code.

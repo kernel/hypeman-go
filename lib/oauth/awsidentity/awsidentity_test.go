@@ -3,10 +3,14 @@ package awsidentity
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -66,14 +70,82 @@ func TestTokenFuncPassesTheDurationAndAlgorithm(t *testing.T) {
 	assert.EqualValues(t, 90, *client.inputs[0].DurationSeconds)
 }
 
-func TestTokenFuncErrors(t *testing.T) {
-	cause := errors.New("access denied")
-	identityToken, err := NewTokenFunc(Config{Client: &fakeSTS{err: cause}, Audience: "https://auth.example.com"})
-	require.NoError(t, err)
-	_, err = identityToken(context.Background())
-	assert.ErrorIs(t, err, cause)
+func TestTokenFuncErrorsKeepNothingSTSSent(t *testing.T) {
+	const secret = "eyJzZWNyZXQ.identity-token-text.c2lnbmF0dXJl"
+	answered := func(status int, code string) error {
+		return &smithy.OperationError{ServiceID: "STS", OperationName: "GetWebIdentityToken", Err: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      &smithy.GenericAPIError{Code: code, Message: "echo " + secret},
+		}}
+	}
+	for name, test := range map[string]struct {
+		cause error
+		want  Error
+		text  string
+	}{
+		"refused": {
+			cause: answered(403, "AccessDenied"),
+			want:  Error{Code: "AccessDenied", StatusCode: 403},
+			text:  "awsidentity: GetWebIdentityToken refused: AccessDenied (HTTP 403)",
+		},
+		"refused by the operation": {
+			cause: answered(400, "SessionDurationEscalationException"),
+			want:  Error{Code: "SessionDurationEscalationException", StatusCode: 400},
+			text:  "awsidentity: GetWebIdentityToken refused: SessionDurationEscalationException (HTTP 400)",
+		},
+		"code that is not a code": {
+			cause: answered(400, secret),
+			want:  Error{StatusCode: 400},
+			text:  "awsidentity: GetWebIdentityToken failed: HTTP 400",
+		},
+		"unknown code that looks like one": {
+			cause: answered(400, "IdentityTokenTextException"),
+			want:  Error{StatusCode: 400},
+			text:  "awsidentity: GetWebIdentityToken failed: HTTP 400",
+		},
+		"answer that could not be read": {
+			cause: &smithy.OperationError{Err: &smithyhttp.ResponseError{
+				Response: &smithyhttp.Response{Response: &http.Response{StatusCode: 200}},
+				Err:      &smithy.DeserializationError{Err: errors.New("unexpected " + secret), Snapshot: []byte(secret)},
+			}},
+			want: Error{StatusCode: 200},
+			text: "awsidentity: GetWebIdentityToken failed: HTTP 200",
+		},
+		"no answer": {
+			cause: &smithy.OperationError{Err: errors.New("get identity: " + secret)},
+			text:  "awsidentity: GetWebIdentityToken failed without an answer",
+		},
+		"deadline": {
+			cause: &smithy.OperationError{Err: fmt.Errorf("%s: %w", secret, context.DeadlineExceeded)},
+			want:  Error{Err: context.DeadlineExceeded},
+			text:  "awsidentity: GetWebIdentityToken: context deadline exceeded",
+		},
+		"cancelled": {
+			cause: &smithy.OperationError{Err: &smithy.CanceledError{Err: context.Canceled}},
+			want:  Error{Err: context.Canceled},
+			text:  "awsidentity: GetWebIdentityToken: context canceled",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			identityToken, err := NewTokenFunc(Config{Client: &fakeSTS{err: test.cause}, Audience: "https://auth.example.com"})
+			require.NoError(t, err)
+			_, err = identityToken(context.Background())
 
-	identityToken, err = NewTokenFunc(Config{Client: &fakeSTS{}, Audience: "https://auth.example.com"})
+			var callErr *Error
+			require.ErrorAs(t, err, &callErr)
+			assert.Equal(t, test.want, *callErr)
+			assert.Equal(t, test.text, err.Error())
+			assert.NotErrorIs(t, err, test.cause)
+			for _, rendering := range []string{err.Error(), fmt.Sprintf("%+v", err), fmt.Sprintf("%#v", err), fmt.Sprintf("%+v", errors.Unwrap(err))} {
+				assert.NotContains(t, rendering, "identity-token-text")
+				assert.NotContains(t, rendering, "IdentityTokenText")
+			}
+		})
+	}
+}
+
+func TestTokenFuncWithoutATokenInTheAnswer(t *testing.T) {
+	identityToken, err := NewTokenFunc(Config{Client: &fakeSTS{}, Audience: "https://auth.example.com"})
 	require.NoError(t, err)
 	_, err = identityToken(context.Background())
 	assert.Error(t, err)
