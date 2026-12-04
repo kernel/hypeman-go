@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.31.0](https://github.com/kernel/hypeman-go/compare/v0.30.0...v0.31.0) (2026-12-04)
+
+
+### Features
+
+* add lib/oauth token sources for OAuth access tokens ([5e97add](https://github.com/kernel/hypeman-go/commit/5e97add54af56416cb378c7184eaf8a8cba38133))
+* keep tokens and server text out of lib/oauth errors and kept responses ([af98b94](https://github.com/kernel/hypeman-go/commit/af98b94ae31c0536096693455f119e5f53e5740d))
+
 ## [0.30.0](https://github.com/kernel/hypeman-go/compare/v0.29.0...v0.30.0) (2026-11-30)
 
 
