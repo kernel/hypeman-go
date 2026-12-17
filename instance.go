@@ -234,7 +234,8 @@ func (r *InstanceService) Wait(ctx context.Context, id string, query InstanceWai
 // Linux-only automatic standby policy based on active inbound TCP connections
 // observed from the host conntrack table.
 type AutoStandbyPolicy struct {
-	// Whether automatic standby is enabled for this instance.
+	// Whether automatic standby is enabled for this instance. A policy created without
+	// it is disabled.
 	Enabled bool `json:"enabled"`
 	// How long the instance must have zero qualifying inbound TCP connections before
 	// Hypeman places it into standby.
@@ -272,7 +273,8 @@ func (r AutoStandbyPolicy) ToParam() AutoStandbyPolicyParam {
 // Linux-only automatic standby policy based on active inbound TCP connections
 // observed from the host conntrack table.
 type AutoStandbyPolicyParam struct {
-	// Whether automatic standby is enabled for this instance.
+	// Whether automatic standby is enabled for this instance. A policy created without
+	// it is disabled.
 	Enabled param.Opt[bool] `json:"enabled,omitzero"`
 	// How long the instance must have zero qualifying inbound TCP connections before
 	// Hypeman places it into standby.
@@ -1680,8 +1682,9 @@ type InstanceUpdateParams struct {
 	// Relative lifetime from when this update is committed, in Go duration format. Use
 	// "0s" to disable automatic expiration. Mutually exclusive with expires_at.
 	Ttl param.Opt[string] `json:"ttl,omitzero"`
-	// Linux-only automatic standby policy based on active inbound TCP connections
-	// observed from the host conntrack table.
+	// Fields to change on the auto-standby policy. Omitted fields keep their current
+	// value, and an empty list clears that list. A disabled policy keeps its idle
+	// timeout and ignore lists, so re-enabling it only needs `enabled: true`.
 	AutoStandby AutoStandbyPolicyParam `json:"auto_standby,omitzero"`
 	// Environment variables to update (merged with existing). Only keys referenced by
 	// the instance's existing credential `source.env` bindings are accepted. Use this
