@@ -22,9 +22,10 @@ const (
 	defaultRefreshTimeout = 10 * time.Second
 	maxResponseBytes      = 1 << 20
 
-	// A token is replaced refreshEarly before it expires, or a quarter of its
-	// lifetime before when that is shorter.
-	refreshEarly = 60 * time.Second
+	// By default a token is replaced defaultRefreshEarly before its usable
+	// lifetime ends, or a quarter of its usable lifetime before when that is
+	// shorter.
+	defaultRefreshEarly = 60 * time.Second
 	// A token is no longer handed out expiryMargin before it expires, or a
 	// tenth of its lifetime before when that is shorter, so that a request
 	// does not arrive with a token that expired on the way.
@@ -76,9 +77,41 @@ type ExchangeConfig struct {
 	// RefreshTimeout bounds one refresh: getting the identity token and
 	// exchanging it. Optional, 10 seconds by default.
 	RefreshTimeout time.Duration
+	// RefreshEarly is how long before a token's usable lifetime ends
+	// (expires_in minus one second, counted from before the exchange starts)
+	// the token source begins refreshing on demand. Optional and must not be
+	// negative.
+	//
+	// Zero uses the default schedule: 60 seconds before the usable lifetime
+	// ends, or a quarter of the usable lifetime when that is shorter.
+	//
+	// A positive duration requests that lead time without the default
+	// quarter-lifetime lead cap, provided the resulting refresh age
+	// (usable - RefreshEarly) is at least a quarter of usable and strictly
+	// before the no-handout deadline (usable - min(5s, usable/10)). When a
+	// token's lifetime does not satisfy both bounds (for example after a
+	// shorter expires_in or when RefreshEarly is at or below the no-handout
+	// margin), it falls back to the default schedule.
+	//
+	// Refreshes are triggered on demand by Token calls rather than a
+	// background loop. When Token is called at or after the refresh point
+	// while the token is still before its no-handout deadline, it returns the
+	// cached token immediately and starts at most one asynchronous refresh
+	// (subject to retry backoff). When RefreshEarly is positive and a slow
+	// successful exchange finishes at or after its scheduled refresh point
+	// while still before the no-handout deadline, the next refresh is placed
+	// midway through the remaining usable window rather than in the past; for
+	// a 1-nanosecond remaining window, integer division rounds the midpoint
+	// offset to zero so the next refresh is due immediately.
+	//
+	// Adding fields to ExchangeConfig is source-compatible with keyed struct
+	// literals, not unkeyed struct literals.
+	RefreshEarly time.Duration
 	// OnRefresh, if not nil, is called after every refresh attempt, from the
-	// goroutine that made it. Callers waiting for that refresh wait for
-	// OnRefresh too, so it should return quickly.
+	// goroutine that made it. A successful refresh reports OutcomeOK with a
+	// nil Err and ExpiresIn set to the token's server-reported lifetime.
+	// Callers waiting for that refresh wait for OnRefresh too, so it should
+	// return quickly.
 	OnRefresh func(RefreshResult)
 }
 
@@ -186,13 +219,16 @@ func transportFailure(err error) error {
 // access token until shortly before it expires.
 //
 // The returned TokenSource is safe for concurrent use and makes one exchange at
-// a time. A token is replaced about a minute before it expires; until it does
-// expire, callers get the cached token without waiting, whether the replacement
-// is in progress or has failed. After a failed exchange the next one waits for a
-// backoff of 1 to 30 seconds, and callers without a usable token get the last
-// error at once. An exchange belongs to no single caller: it is bounded by
-// [ExchangeConfig.RefreshTimeout] and continues when a waiting caller's context
-// ends, while that caller returns with its context's error.
+// a time. Refreshes happen on demand when Token is called rather than in a
+// background loop. By default a token is replaced about a minute before it
+// expires (or at the lead time configured by [ExchangeConfig.RefreshEarly]);
+// until it reaches its no-handout deadline, callers get the cached token
+// without waiting, whether the replacement is in progress or has failed. After
+// a failed exchange the next one waits for a backoff of 1 to 30 seconds, and
+// callers without a usable token get the last error at once. An exchange
+// belongs to no single caller: it is bounded by [ExchangeConfig.RefreshTimeout]
+// and continues when a waiting caller's context ends, while that caller returns
+// with its context's error.
 func NewTokenSource(cfg ExchangeConfig) (TokenSource, error) {
 	endpoint, err := tokenEndpoint(cfg.Issuer)
 	if err != nil {
@@ -206,6 +242,9 @@ func NewTokenSource(cfg ExchangeConfig) (TokenSource, error) {
 	}
 	if cfg.RefreshTimeout < 0 {
 		return nil, errors.New("oauth: RefreshTimeout must not be negative")
+	}
+	if cfg.RefreshEarly < 0 {
+		return nil, errors.New("oauth: RefreshEarly must not be negative")
 	}
 	client := http.Client{}
 	if cfg.HTTPClient != nil {
@@ -224,6 +263,7 @@ func NewTokenSource(cfg ExchangeConfig) (TokenSource, error) {
 		identityToken: cfg.IdentityToken,
 		client:        &client,
 		timeout:       timeout,
+		refreshEarly:  cfg.RefreshEarly,
 		onRefresh:     cfg.OnRefresh,
 		now:           time.Now,
 	}, nil
@@ -258,6 +298,7 @@ type exchangeTokenSource struct {
 	identityToken IdentityTokenFunc
 	client        *http.Client
 	timeout       time.Duration
+	refreshEarly  time.Duration
 	onRefresh     func(RefreshResult)
 	now           func() time.Time
 
@@ -320,7 +361,8 @@ func (s *exchangeTokenSource) run(ctx context.Context, r *refresh) {
 	// seconds up to an expiry that is itself cut to a whole second, so as
 	// much as a second of it may be gone already.
 	usable := lifetime - time.Second
-	expiresAt := start.Add(usable - min(expiryMargin, usable/10))
+	noHandoutAge := usable - min(expiryMargin, usable/10)
+	expiresAt := start.Add(noHandoutAge)
 	if err == nil && !end.Before(expiresAt) {
 		token, lifetime, err = "", 0, &ExchangeError{StatusCode: http.StatusOK, Err: errTooLate}
 	}
@@ -332,7 +374,7 @@ func (s *exchangeTokenSource) run(ctx context.Context, r *refresh) {
 		s.lastErr = err
 	} else {
 		s.token = token
-		s.refreshAt = start.Add(usable - min(refreshEarly, usable/4))
+		s.refreshAt = s.refreshTime(start, end, expiresAt, usable, noHandoutAge)
 		s.expiresAt = expiresAt
 		s.backoff, s.retryAt, s.lastErr = 0, time.Time{}, nil
 	}
@@ -351,6 +393,21 @@ func (s *exchangeTokenSource) run(ctx context.Context, r *refresh) {
 		s.onRefresh(result)
 	}
 	close(r.done)
+}
+
+func (s *exchangeTokenSource) refreshTime(start, end, expiresAt time.Time, usable, noHandoutAge time.Duration) time.Time {
+	refreshAge := usable - min(defaultRefreshEarly, usable/4)
+	if s.refreshEarly == 0 {
+		return start.Add(refreshAge)
+	}
+	if candidateAge := usable - s.refreshEarly; candidateAge >= usable/4 && candidateAge < noHandoutAge {
+		refreshAge = candidateAge
+	}
+	refreshAt := start.Add(refreshAge)
+	if !end.Before(refreshAt) {
+		refreshAt = end.Add(expiresAt.Sub(end) / 2)
+	}
+	return refreshAt
 }
 
 func (s *exchangeTokenSource) exchange(ctx context.Context) (string, time.Duration, error) {
