@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/kernel/hypeman-go/compare/v0.31.0...v0.32.0) (2026-12-17)
+
+
+### Features
+
+* Import Firecracker standby instances from trusted peers ([7630733](https://github.com/kernel/hypeman-go/commit/763073320fc29c7e6c6b8ebd7b0e5fdccfc3408e))
+
 ## [0.31.0](https://github.com/kernel/hypeman-go/compare/v0.30.0...v0.31.0) (2026-12-04)
 
 

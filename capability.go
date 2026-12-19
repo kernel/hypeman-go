@@ -117,10 +117,13 @@ type CapabilitiesHost struct {
 	Arch string `json:"arch" api:"required"`
 	// Host operating system
 	Os string `json:"os" api:"required"`
+	// Whitespace-normalized CPU model when reported by the host
+	CPUModel string `json:"cpu_model"`
 	// JSON contains metadata for fields, check presence with [respjson.Field.Valid].
 	JSON struct {
 		Arch        respjson.Field
 		Os          respjson.Field
+		CPUModel    respjson.Field
 		ExtraFields map[string]respjson.Field
 		raw         string
 	} `json:"-"`
