@@ -1001,6 +1001,19 @@ func TestNewTokenSourceValidatesItsConfiguration(t *testing.T) {
 	cfg.RefreshTimeout = -time.Second
 	_, err = NewTokenSource(cfg)
 	assert.Error(t, err)
+
+	for _, d := range []time.Duration{-time.Second, -time.Nanosecond} {
+		cfg = valid
+		cfg.RefreshEarly = d
+		_, err = NewTokenSource(cfg)
+		assert.Error(t, err, d)
+	}
+	for _, d := range []time.Duration{0, 660 * time.Second} {
+		cfg = valid
+		cfg.RefreshEarly = d
+		_, err = NewTokenSource(cfg)
+		assert.NoError(t, err, d)
+	}
 }
 
 func TestTrailingSlashIssuerUsesTheSameEndpoint(t *testing.T) {
@@ -1042,4 +1055,677 @@ func (j *recordingJar) SetCookies(*url.URL, []*http.Cookie) { j.calls.Add(1) }
 func (j *recordingJar) Cookies(*url.URL) []*http.Cookie {
 	j.calls.Add(1)
 	return []*http.Cookie{{Name: "session", Value: "1"}}
+}
+
+func TestRefreshEarlySchedulesOnDemand(t *testing.T) {
+	t.Run("900s token with 660s lead refreshes at 239s", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(numbered(&requests, 900))
+		defer srv.Close()
+		h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 660 * time.Second})
+		ctx := context.Background()
+
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		result := h.awaitRefresh(t)
+		assert.Equal(t, OutcomeOK, result.Outcome)
+		assert.NoError(t, result.Err)
+		assert.Equal(t, 900*time.Second, result.ExpiresIn)
+
+		// Just before 239s: still cached, no refresh.
+		h.clock.Advance(239*time.Second - time.Millisecond)
+		for range 5 {
+			token, err = h.Token(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "token-1", token)
+		}
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+
+		// At exact 239s: still no background refresh until Token is called.
+		h.clock.Advance(time.Millisecond)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+
+		// Token call at 239s returns the cached token and triggers one async refresh.
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		result = h.awaitRefresh(t)
+		assert.Equal(t, OutcomeOK, result.Outcome)
+		assert.NoError(t, result.Err)
+		assert.Equal(t, 900*time.Second, result.ExpiresIn)
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("positive lead is not capped at a quarter of usable lifetime", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(numbered(&requests, 300))
+		defer srv.Close()
+		// usable = 299s, usable/4 = 74.75s, candidate = 299s - 200s = 99s (>= 74.75s).
+		h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 200 * time.Second})
+		ctx := context.Background()
+
+		_, err := h.Token(ctx)
+		require.NoError(t, err)
+		h.awaitRefresh(t)
+
+		h.clock.Advance(99*time.Second - time.Millisecond)
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+
+		h.clock.Advance(time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+}
+
+func TestRefreshEarlyConcurrentCallersStartOneAsyncRefresh(t *testing.T) {
+	var requests, identities atomic.Int32
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := requests.Add(1)
+		if n == 2 {
+			<-release
+		}
+		writeToken(w, fmt.Sprintf("token-%d", n), 900)
+	}))
+	defer srv.Close()
+	h := newHarness(t, ExchangeConfig{
+		Issuer:       srv.URL,
+		RefreshEarly: 660 * time.Second,
+		IdentityToken: func(context.Context) (string, error) {
+			identities.Add(1)
+			return "identity", nil
+		},
+	})
+	ctx := context.Background()
+
+	token, err := h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	h.awaitRefresh(t)
+
+	h.clock.Advance(239 * time.Second)
+	const callers = 50
+	var wg sync.WaitGroup
+	tokens := make([]string, callers)
+	errs := make([]error, callers)
+	for i := range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tokens[i], errs[i] = h.Token(ctx)
+		}()
+	}
+	wg.Wait()
+
+	for i := range callers {
+		require.NoError(t, errs[i])
+		assert.Equal(t, "token-1", tokens[i])
+	}
+	require.Eventually(t, func() bool { return requests.Load() == 2 }, 5*time.Second, time.Millisecond)
+	h.assertNoRefresh(t)
+	assert.EqualValues(t, 2, requests.Load())
+	assert.EqualValues(t, 2, identities.Load())
+
+	close(release)
+	assert.Equal(t, OutcomeOK, h.awaitRefresh(t).Outcome)
+
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-2", token)
+	assert.EqualValues(t, 2, requests.Load())
+}
+
+func TestRefreshEarlyFallsBackToDefaultSchedule(t *testing.T) {
+	t.Run("300s downgrade falls back to 239s", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			expiresIn := 300
+			if n == 1 {
+				expiresIn = 900
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), expiresIn)
+		}))
+		defer srv.Close()
+		h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 660 * time.Second})
+		ctx := context.Background()
+
+		// First token lives 900s and refreshes at 239s.
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		assert.Equal(t, 900*time.Second, h.awaitRefresh(t).ExpiresIn)
+
+		h.clock.Advance(239 * time.Second)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		assert.Equal(t, 300*time.Second, h.awaitRefresh(t).ExpiresIn)
+
+		// Second token lives 300s; candidate 299s - 660s < 74.75s, so it falls
+		// back to the default schedule (299s - 60s = 239s).
+		h.clock.Advance(239*time.Second - time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+
+		h.clock.Advance(time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		h.awaitRefresh(t)
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-3", token)
+		assert.EqualValues(t, 3, requests.Load())
+	})
+
+	cases := []struct {
+		name         string
+		expiresIn    int
+		refreshEarly time.Duration
+		wantAge      time.Duration
+	}{
+		{
+			name:         "candidate equals usable/4 uses requested lead",
+			expiresIn:    881, // usable=880s, usable/4=220s, candidate=220s
+			refreshEarly: 660 * time.Second,
+			wantAge:      220 * time.Second,
+		},
+		{
+			name:         "candidate below usable/4 falls back to default",
+			expiresIn:    880, // usable=879s, usable/4=219.75s, candidate=219s -> default=819s
+			refreshEarly: 660 * time.Second,
+			wantAge:      819 * time.Second,
+		},
+		{
+			name:         "candidate before no-handout deadline uses requested lead",
+			expiresIn:    900, // usable=899s, noHandout=894s, candidate=893s
+			refreshEarly: 6 * time.Second,
+			wantAge:      893 * time.Second,
+		},
+		{
+			name:         "candidate at no-handout deadline falls back to default",
+			expiresIn:    900, // usable=899s, noHandout=894s, candidate=894s -> default=839s
+			refreshEarly: 5 * time.Second,
+			wantAge:      839 * time.Second,
+		},
+		{
+			name:         "candidate past no-handout deadline falls back to default",
+			expiresIn:    900, // usable=899s, noHandout=894s, candidate=898s -> default=839s
+			refreshEarly: time.Second,
+			wantAge:      839 * time.Second,
+		},
+		{
+			name:         "short token falls back to quarter-lifetime default",
+			expiresIn:    40, // usable=39s, default=39s-9.75s=29.25s
+			refreshEarly: 660 * time.Second,
+			wantAge:      29250 * time.Millisecond,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewServer(numbered(&requests, tc.expiresIn))
+			defer srv.Close()
+			h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: tc.refreshEarly})
+			ctx := context.Background()
+
+			token, err := h.Token(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "token-1", token)
+			h.awaitRefresh(t)
+
+			h.clock.Advance(tc.wantAge - time.Millisecond)
+			token, err = h.Token(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "token-1", token)
+			h.assertNoRefresh(t)
+			assert.EqualValues(t, 1, requests.Load())
+
+			h.clock.Advance(time.Millisecond)
+			token, err = h.Token(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "token-1", token)
+			h.awaitRefresh(t)
+			assert.EqualValues(t, 2, requests.Load())
+		})
+	}
+}
+
+func TestRefreshEarlySlowResponseAndNoBackgroundLoop(t *testing.T) {
+	t.Run("slow response arriving after scheduled point refreshes midway through remaining window", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			if n == 1 {
+				// Scheduled refreshAt is 239s, expiresAt is 894s. Arriving at 250s
+				// leaves 644s usable; midpoint puts refreshAt at 250s + 322s = 572s.
+				h.clock.Advance(250 * time.Second)
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), 900)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 660 * time.Second, RefreshTimeout: 5 * time.Minute})
+		ctx := context.Background()
+
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+
+		// Calling Token immediately after arrival does not trigger a refresh loop.
+		for range 10 {
+			token, err = h.Token(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "token-1", token)
+		}
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+
+		// Advance to just before 572s (322s - 1ms after arrival at 250s).
+		h.clock.Advance(322*time.Second - time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+
+		// At exact 572s: returns cached token and triggers one async refresh.
+		h.clock.Advance(time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("slow response arriving at exact scheduled point shifts into remaining window", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			if n == 1 {
+				// Arriving at exact 239s leaves 655s usable; midpoint is +327.5s.
+				h.clock.Advance(239 * time.Second)
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), 900)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 660 * time.Second, RefreshTimeout: 5 * time.Minute})
+		ctx := context.Background()
+
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+
+		h.clock.Advance(327500*time.Millisecond - time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+
+		h.clock.Advance(time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("very short lifetime slow response refreshes midway through remaining window", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			if n == 1 {
+				// expires_in=2 => usable=1s, expiresAt=900ms, candidate=500ms.
+				// Arriving at 600ms leaves 300ms; midpoint puts refreshAt at 750ms.
+				h.clock.Advance(600 * time.Millisecond)
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), 2)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 500 * time.Millisecond})
+		ctx := context.Background()
+
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+
+		// At 600ms and 749ms: no immediate refresh loop.
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+
+		h.clock.Advance(149 * time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+
+		// At 750ms: refreshes once.
+		h.clock.Advance(time.Millisecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("2ns remaining still schedules strictly inside remaining window", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			if n == 1 {
+				// expires_in=2 => expiresAt=900ms; arriving 2ns early leaves 2ns,
+				// so midpoint offset is 1ns (refreshAt = end + 1ns < expiresAt).
+				h.clock.Advance(900*time.Millisecond - 2*time.Nanosecond)
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), 2)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 500 * time.Millisecond})
+		ctx := context.Background()
+
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		assert.Equal(t, OutcomeOK, h.awaitRefresh(t).Outcome)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+
+		h.clock.Advance(time.Nanosecond)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		assert.Equal(t, OutcomeOK, h.awaitRefresh(t).Outcome)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("1ns remaining rounds midpoint offset to zero", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			if n == 1 {
+				// expires_in=2 => expiresAt=900ms; arriving 1ns early leaves 1ns,
+				// so remaining/2 rounds to 0 and refreshAt == end.
+				h.clock.Advance(900*time.Millisecond - time.Nanosecond)
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), 2)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 500 * time.Millisecond})
+		ctx := context.Background()
+
+		// On wake-up at end, token-1 is returned while refreshAt == end starts
+		// the replacement exchange immediately.
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		assert.Equal(t, OutcomeOK, h.awaitRefresh(t).Outcome)
+		assert.Equal(t, OutcomeOK, h.awaitRefresh(t).Outcome)
+		assert.EqualValues(t, 2, requests.Load())
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("late response at no-handout deadline is still rejected", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			h.clock.Advance(900 * time.Millisecond)
+			writeToken(w, "token-1", 2)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 500 * time.Millisecond})
+
+		_, err := h.Token(context.Background())
+		var exchangeErr *ExchangeError
+		require.ErrorAs(t, err, &exchangeErr)
+		assert.Equal(t, "oauth: token exchange failed: HTTP 200: access token expired before it arrived", err.Error())
+		assert.Equal(t, OutcomeExchangeError, h.awaitRefresh(t).Outcome)
+		assert.EqualValues(t, 1, requests.Load())
+	})
+
+	t.Run("no background refresh loop while idle", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(numbered(&requests, 900))
+		defer srv.Close()
+		h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 660 * time.Second})
+
+		_, err := h.Token(context.Background())
+		require.NoError(t, err)
+		h.awaitRefresh(t)
+
+		h.clock.Advance(2 * time.Hour)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+	})
+}
+
+func TestRefreshEarlyZeroPreservesDefaultSchedule(t *testing.T) {
+	t.Run("900s token does not refresh at 239s and refreshes at 839s", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(numbered(&requests, 900))
+		defer srv.Close()
+		h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 0})
+		ctx := context.Background()
+
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+
+		h.clock.Advance(239 * time.Second)
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+
+		h.clock.Advance(600*time.Second - time.Millisecond) // 839s - 1ms
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 1, requests.Load())
+
+		h.clock.Advance(time.Millisecond) // exact 839s
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("short lifetime quarter clipping unchanged", func(t *testing.T) {
+		var requests atomic.Int32
+		srv := httptest.NewServer(numbered(&requests, 40))
+		defer srv.Close()
+		h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 0})
+		ctx := context.Background()
+
+		_, err := h.Token(ctx)
+		require.NoError(t, err)
+		h.awaitRefresh(t)
+
+		// usable = 39s, min(60s, 39s/4) = 9.75s => refreshAt = 29.25s.
+		h.clock.Advance(29250*time.Millisecond - time.Millisecond)
+		_, err = h.Token(ctx)
+		require.NoError(t, err)
+		h.assertNoRefresh(t)
+
+		h.clock.Advance(time.Millisecond)
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+
+	t.Run("zero leaves slow response schedule unchanged", func(t *testing.T) {
+		var h *harness
+		var requests atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := requests.Add(1)
+			if n == 1 {
+				// expires_in=2 => default refreshAt=750ms, expiresAt=900ms.
+				h.clock.Advance(800 * time.Millisecond)
+			}
+			writeToken(w, fmt.Sprintf("token-%d", n), 2)
+		}))
+		defer srv.Close()
+		h = newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 0})
+		ctx := context.Background()
+
+		// With zero RefreshEarly, refreshAt stays at start+750ms, so waking at
+		// 800ms returns token-1 and starts the replacement exchange immediately.
+		token, err := h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		h.awaitRefresh(t)
+		h.awaitRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-2", token)
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, 2, requests.Load())
+	})
+}
+
+func TestRefreshEarlyFailedRefreshBackoffAndNoHandoutBoundary(t *testing.T) {
+	var requests atomic.Int32
+	var fail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := requests.Add(1)
+		if fail.Load() {
+			writeError(w, http.StatusServiceUnavailable, CodeTemporarilyUnavailable)
+			return
+		}
+		writeToken(w, fmt.Sprintf("token-%d", n), 900)
+	}))
+	defer srv.Close()
+	h := newHarness(t, ExchangeConfig{Issuer: srv.URL, RefreshEarly: 660 * time.Second})
+	ctx := context.Background()
+
+	// Initial token issued at t=0 (usable=899s, refreshAt=239s, expiresAt=894s).
+	token, err := h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	h.awaitRefresh(t)
+
+	fail.Store(true)
+
+	// At t=239s: cached token is served while refresh fails and starts 1s backoff.
+	h.clock.Advance(239 * time.Second)
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	assert.Equal(t, OutcomeExchangeError, h.awaitRefresh(t).Outcome)
+	assert.EqualValues(t, 2, requests.Load())
+
+	// Backoff doubles 1s -> 2s -> 4s -> 8s -> 16s -> 30s -> 30s while token-1 stays usable.
+	elapsed := 239 * time.Second
+	wantRequests := int32(2)
+	for _, wait := range []time.Duration{1, 2, 4, 8, 16, 30, 30} {
+		step := wait * time.Second
+		h.clock.Advance(step - time.Millisecond)
+		elapsed += step - time.Millisecond
+		for range 5 {
+			token, err = h.Token(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "token-1", token)
+		}
+		h.assertNoRefresh(t)
+		assert.EqualValues(t, wantRequests, requests.Load())
+
+		h.clock.Advance(time.Millisecond)
+		elapsed += time.Millisecond
+		token, err = h.Token(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "token-1", token)
+		assert.Equal(t, OutcomeExchangeError, h.awaitRefresh(t).Outcome)
+		wantRequests++
+		assert.EqualValues(t, wantRequests, requests.Load())
+	}
+
+	// Trigger one more failed refresh at t=893s so we are inside its 30s backoff
+	// across the exact 894s no-handout boundary.
+	h.clock.Advance(893*time.Second - elapsed)
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	assert.Equal(t, OutcomeExchangeError, h.awaitRefresh(t).Outcome)
+	wantRequests++
+	assert.EqualValues(t, wantRequests, requests.Load())
+
+	// Just before 894s (t = 893.999s): token-1 is still handed out.
+	h.clock.Advance(time.Second - time.Millisecond)
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "token-1", token)
+	h.assertNoRefresh(t)
+	assert.EqualValues(t, wantRequests, requests.Load())
+
+	// Exact 894s no-handout boundary: token-1 is refused; during backoff caller
+	// receives the last ExchangeError without triggering a request.
+	h.clock.Advance(time.Millisecond)
+	token, err = h.Token(ctx)
+	assert.Empty(t, token)
+	var exchangeErr *ExchangeError
+	require.ErrorAs(t, err, &exchangeErr)
+	assert.Equal(t, CodeTemporarilyUnavailable, exchangeErr.Code)
+	h.assertNoRefresh(t)
+	assert.EqualValues(t, wantRequests, requests.Load())
+
+	// Once backoff expires and the server recovers, caller gets a fresh token.
+	fail.Store(false)
+	h.clock.Advance(29 * time.Second) // t = 923s (30s after the 893s failure)
+	token, err = h.Token(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf("token-%d", wantRequests+1), token)
+	assert.Equal(t, OutcomeOK, h.awaitRefresh(t).Outcome)
+	assert.EqualValues(t, wantRequests+1, requests.Load())
 }
